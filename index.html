@@ -3597,6 +3597,17 @@ async function fsSet(col, id, obj) {
   return true;
 }
 
+// Índice email -> uid (colección userIndex): permite encontrar a otro usuario sin listar a todos.
+function emailKey(email) { return encodeURIComponent(String(email || '').trim().toLowerCase()); }
+async function uidByEmail(email) {
+  const d = await fsGet('userIndex', emailKey(email));
+  return d && d.uid ? d.uid : null;
+}
+async function registrarEnIndice(user) {
+  if (!user || !user.email) return;
+  try { await fsSet('userIndex', emailKey(user.email), { uid: user.uid }); } catch (e) { console.warn('userIndex:', e); }
+}
+
 async function fsDelete(col, id) {
   if (!FB_TOKEN) throw new Error('not auth');
   const r = await fetch(`${FS_URL}/${col}/${id}`, {
@@ -4251,6 +4262,7 @@ async function handleAuthUser(user) {
 
   // ── Con internet: verificar en Firebase ──────
   try {
+    registrarEnIndice(user);
     let data = await fsGet('users', user.uid);
     if (!data) {
       const status = user.email === ADMIN_EMAIL ? 'approved' : 'pending';
@@ -5372,8 +5384,8 @@ async function deleteMetaView(id) {
 }
 
 // ── Share ──
-async function shareAccess(){const email=document.getElementById('share-email').value.trim();const role=document.getElementById('share-role').value;if(!email){showToast('Ingresá un email');return;}try{const users=await fsList('users');const target=users.find(u=>u.email===email);if(!target){showToast('❌ Usuario no encontrado');return;}if(!userData.sharedWith)userData.sharedWith={};userData.sharedWith[target.id]={email,role,since:new Date().toISOString()};await saveToFirestore();document.getElementById('share-email').value='';renderSharedList();showToast('✅ Acceso compartido');}catch(e){showToast('Error: '+e.message);}}
-function renderSharedList(){const shared=userData.sharedWith||{};const el=document.getElementById('share-list');if(!el)return;const entries=Object.entries(shared);if(!entries.length){el.innerHTML='';return;}el.innerHTML=entries.map(([uid,info])=>`<div class="share-row"><div class="share-info"><div class="share-email">${info.email}</div><div class="share-role">${info.role==='editor'?'Colaborador':'Solo lectura'}</div></div><button class="btn-danger" style="padding:5px 10px;font-size:11px" onclick="revokeShare('${uid}')">Revocar</button></div>`).join('');}
+async function shareAccess(){const email=document.getElementById('share-email').value.trim();const role=document.getElementById('share-role').value;if(!email){showToast('Ingresá un email');return;}try{const targetId=await uidByEmail(email);if(!targetId){showToast('❌ Usuario no encontrado (tiene que haber entrado al menos una vez)');return;}if(!userData.sharedWith)userData.sharedWith={};userData.sharedWith[targetId]={email,role,since:new Date().toISOString()};await saveToFirestore();document.getElementById('share-email').value='';renderSharedList();showToast('✅ Acceso compartido');}catch(e){showToast('Error: '+e.message);}}
+function renderSharedList(){const shared=userData.sharedWith||{};const el=document.getElementById('share-list');if(!el)return;const entries=Object.entries(shared);if(!entries.length){el.innerHTML='';return;}el.innerHTML=entries.map(([uid,info])=>`<div class="share-row"><div class="share-info"><div class="share-email">${String(info.email).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}</div><div class="share-role">${info.role==='editor'?'Colaborador':'Solo lectura'}</div></div><button class="btn-danger" style="padding:5px 10px;font-size:11px" onclick="revokeShare('${uid}')">Revocar</button></div>`).join('');}
 async function revokeShare(uid){if(!confirm('¿Revocar acceso?'))return;delete userData.sharedWith[uid];await saveToFirestore();renderSharedList();showToast('Revocado');}
 
 // ── Export ──
@@ -7482,10 +7494,9 @@ async function vincularPareja() {
   if (!email || !nombre) { showToast('Completá email y nombre'); return; }
   if (email === currentUser.email) { showToast('No podés vincularte con vos mismo'); return; }
   try {
-    const users  = await fsList('users');
-    const target = users.find(u => u.email === email);
-    if (!target) { showToast('❌ Usuario no encontrado en FlowCash'); return; }
-    userData.pareja = { activo: true, email, nombre, uid: target.id };
+    const targetId = await uidByEmail(email);
+    if (!targetId) { showToast('❌ Usuario no encontrado en FlowCash (tiene que haber entrado al menos una vez)'); return; }
+    userData.pareja = { activo: true, email, nombre, uid: targetId };
     await saveToFirestore();
     renderPareja();
     showToast(`✅ Vinculado con ${nombre}`);
