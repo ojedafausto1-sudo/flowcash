@@ -6,6 +6,11 @@ service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
     function isAdmin() { return signedIn() && request.auth.token.email == 'ojedafausto1@gmail.com'; }
+    // el email guardado tiene que ser el de la cuenta (que nadie se haga pasar por otro en la lista del admin)
+    function ownEmail() {
+      return request.resource.data.get('email', '') == ''
+        || request.resource.data.get('email', '').lower() == request.auth.token.email.lower();
+    }
 
     match /users/{uid} {
       allow get: if isAdmin() || (signedIn() && (
@@ -14,10 +19,10 @@ service cloud.firestore {
         request.auth.uid in resource.data.get('sharedWith', {})
       ));
       allow list: if isAdmin();
-      allow create: if isAdmin() || (signedIn() && request.auth.uid == uid
+      allow create: if isAdmin() || (signedIn() && request.auth.uid == uid && ownEmail()
         && request.resource.data.get('status', '') == 'pending'
         && !request.resource.data.keys().hasAny(['accessUntil', 'plan']));
-      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid && ownEmail()
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['accessUntil', 'plan'])
         && (request.resource.data.get('status', '') == resource.data.get('status', '')
             || request.resource.data.get('status', '') == 'pending'));
