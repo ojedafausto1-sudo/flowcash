@@ -3562,6 +3562,9 @@ function fbRestoreSession() {
   return null;
 }
 
+// Escapa texto que escriben los usuarios antes de meterlo en innerHTML (evita XSS entre usuarios y en el panel de admin)
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function escJs(v){return esc(String(v??'').replace(/\\/g,'\\\\').replace(/'/g,"\\'"));}
 // ── Firestore ────────────────────────────────
 async function fsGet(col, id) {
   if (!FB_TOKEN) return null;
@@ -4697,8 +4700,8 @@ function buildTxHTML(tx, selectable) {
     ${cb}
     <div class="tx-icon" style="background:${txIconBg(tx)}">${txIcon(tx)}</div>
     <div class="tx-info">
-      <div class="tx-name">${tx.concepto}</div>
-      <div class="tx-meta"><span>${tx.categoria}</span>·<span>${tx.billetera||''}</span>·<span>${tx.fecha}</span><span class="badge ${tx.estado==='Pagado'?'badge-paid':'badge-pending'}">${tx.estado}</span>${tx.vencimiento && tx.estado==='Pendiente' ? (() => {
+      <div class="tx-name">${esc(tx.concepto)}</div>
+      <div class="tx-meta"><span>${esc(tx.categoria)}</span>·<span>${tx.billetera||''}</span>·<span>${tx.fecha}</span><span class="badge ${tx.estado==='Pagado'?'badge-paid':'badge-pending'}">${tx.estado}</span>${tx.vencimiento && tx.estado==='Pendiente' ? (() => {
     const diff = Math.ceil((new Date(tx.vencimiento) - new Date()) / (1000*60*60*24));
     const color = diff < 0 ? 'var(--red)' : diff <= 3 ? 'var(--yellow)' : 'var(--text3)';
     const label = diff < 0 ? `Venció hace ${Math.abs(diff)}d` : diff === 0 ? 'Vence hoy' : `Vence en ${diff}d`;
@@ -4809,7 +4812,7 @@ function renderCuotas(){
     const done=txs.filter(t=>t.estado==='Pagado').length,pend=txs.filter(t=>t.estado==='Pendiente').length;
     const pagas=desde-1+done,pct=Math.round(pagas/tot*100);
     const color=pct>=100?'var(--green)':pct>=50?'var(--accent)':'var(--yellow)';
-    return `<div class="cuota-card"><div class="cuota-header"><div><div class="cuota-name">${txIcon(first)} ${base}</div><div class="cuota-meta">${first.categoria}·${first.billetera}</div></div><div style="text-align:right"><div class="cuota-amount">${fmtARS(first.importe)}/cuota</div>${pend>0?`<div class="cuota-debt">Deuda:${fmtARS(first.importe*pend)}</div>`:''}</div></div><div class="budget-bar-bg"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div><div class="cuota-progress"><span>${pagas} de ${tot}</span><span>Resta:${fmtARS(first.importe*(tot-pagas))}</span></div></div>`;
+    return `<div class="cuota-card"><div class="cuota-header"><div><div class="cuota-name">${txIcon(first)} ${base}</div><div class="cuota-meta">${esc(first.categoria)}·${first.billetera}</div></div><div style="text-align:right"><div class="cuota-amount">${fmtARS(first.importe)}/cuota</div>${pend>0?`<div class="cuota-debt">Deuda:${fmtARS(first.importe*pend)}</div>`:''}</div></div><div class="budget-bar-bg"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div><div class="cuota-progress"><span>${pagas} de ${tot}</span><span>Resta:${fmtARS(first.importe*(tot-pagas))}</span></div></div>`;
   }).join('');
 }
 
@@ -5178,7 +5181,7 @@ function renderTarjetas() {
     return `<div class="tarjeta-card">
       <div class="tarjeta-chip" style="background:${t.color||'#1d4ed8'}">${isCredito?'💳':'🏧'}</div>
       <div class="tarjeta-info">
-        <div class="tarjeta-name">${t.nombre}</div>
+        <div class="tarjeta-name">${esc(t.nombre)}</div>
         <div class="tarjeta-dates">
           ${t.red||'Visa'} · ${isCredito?'Crédito':'Débito'} · ${t.billetera||'—'}
         </div>
@@ -5210,7 +5213,7 @@ function renderMetas(){
     return `<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border2)">
       <span style="font-size:20px">${m.icon||'🎯'}</span>
       <div style="flex:1;min-width:0">
-        <div style="font-size:13px;font-weight:600;color:var(--text)">${m.nombre}</div>
+        <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(m.nombre)}</div>
         <div class="budget-bar-bg" style="margin-top:4px"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div>
       </div>
       <span style="font-family:var(--mono);font-size:13px;font-weight:700;color:${color}">${pct}%</span>
@@ -5309,7 +5312,7 @@ function renderMetasView() {
       <div class="meta-view-header">
         <div class="meta-view-icon">${m.icon || '🎯'}</div>
         <div class="meta-view-info">
-          <div class="meta-view-name">${m.nombre}</div>
+          <div class="meta-view-name">${esc(m.nombre)}</div>
           <div class="meta-view-fecha">${estadoFecha || '<span style="color:var(--text3)">Sin fecha límite</span>'}</div>
         </div>
         <div class="meta-view-amounts">
@@ -5518,7 +5521,7 @@ function applyTheme(name){const theme=THEMES[name]||THEMES.dark;Object.entries(t
 function applyCustomColor(val){document.documentElement.style.setProperty('--accent',val);document.documentElement.style.setProperty('--accent2',val);localStorage.setItem('fc_custom_color',val);}
 function resetTheme(){localStorage.removeItem('fc_theme');localStorage.removeItem('fc_custom_color');applyTheme('dark');const cp=document.getElementById('custom-primary');if(cp)cp.value='#38bdf8';showToast('Tema restaurado');}
 function loadSavedTheme(){applyTheme(localStorage.getItem('fc_theme')||'dark');const cc=localStorage.getItem('fc_custom_color');if(cc){document.documentElement.style.setProperty('--accent',cc);const cp=document.getElementById('custom-primary');if(cp)cp.value=cc;}}
-function renderThemePanel(){const el=document.getElementById('theme-presets');if(el)el.innerHTML=Object.entries(THEMES).map(([k,t])=>`<button class="btn-secondary theme-preset-btn ${currentTheme===k?'active':''}" data-theme="${k}" style="text-align:left;padding:10px 12px;${currentTheme===k?'border-color:var(--accent);color:var(--accent)':''}" onclick="applyTheme('${k}')">${t.name}</button>`).join('');}
+function renderThemePanel(){const el=document.getElementById('theme-presets');if(el)el.innerHTML=Object.entries(THEMES).map(([k,t])=>`<button class="btn-secondary theme-preset-btn ${currentTheme===k?'active':''}" data-theme="${k}" style="text-align:left;padding:10px 12px;${currentTheme===k?'border-color:var(--accent);color:var(--accent)':''}" onclick="applyTheme('${k}')">${esc(t.name)}</button>`).join('');}
 function openThemePanel(){renderThemePanel();document.getElementById('theme-panel').classList.add('open');document.getElementById('theme-overlay').classList.add('open');}
 function closeThemePanel(){document.getElementById('theme-panel').classList.remove('open');document.getElementById('theme-overlay').classList.remove('open');}
 
@@ -5618,7 +5621,7 @@ function renderSmartBanner() {
     const colorTipo = ultimo.tipo === 'Gasto' ? 'var(--red)' : ultimo.tipo === 'Ingreso' ? 'var(--green)' : 'var(--accent)';
     html += `<div class="smart-last" style="display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--surface2);border-radius:var(--radius-sm);margin-bottom:14px;font-size:12px">
       <span style="color:var(--text3);flex-shrink:0">Última carga:</span>
-      <span style="color:var(--text);font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${ultimo.concepto}</span>
+      <span style="color:var(--text);font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ultimo.concepto)}</span>
       <span style="color:${colorTipo};font-family:var(--mono);font-weight:700;flex-shrink:0">${fmtARS(ultimo.importe)}</span>
       <span style="color:var(--text3);flex-shrink:0">${cuandoStr}</span>
     </div>`;
@@ -5648,7 +5651,7 @@ function renderRecurrentesBanner() {
           <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface2);border-radius:var(--radius-sm)">
             <span style="font-size:18px;flex-shrink:0">${CAT_ICONS[r.categoria]||'📦'}</span>
             <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.concepto}</div>
+              <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.concepto)}</div>
               <div style="font-size:11px;color:var(--text3)">~${fmtARS(r.importeProm)} · día ${r.diaTipico} · ${r.meses} meses</div>
             </div>
             <button class="btn-secondary" style="padding:5px 10px;font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3);flex-shrink:0" onclick="cargarRecurrente(${i})">+ Cargar</button>
@@ -5819,8 +5822,8 @@ function renderEsperados() {
         <button class="esperado-check" onclick="togglePagadoEsperado('${e.key.replace(/'/g, "\\'")}')"></button>
         <span style="font-size:20px;flex-shrink:0">${CAT_ICONS[e.categoria]||'📦'}</span>
         <div class="esperado-info">
-          <div class="esperado-concepto">${e.concepto}</div>
-          <div class="esperado-meta">${e.categoria} · día ${e.diaTipico}</div>
+          <div class="esperado-concepto">${esc(e.concepto)}</div>
+          <div class="esperado-meta">${esc(e.categoria)} · día ${e.diaTipico}</div>
         </div>
         <span class="esperado-monto">${fmtARS(e.importeProm)}</span>
       </div>
@@ -5831,8 +5834,8 @@ function renderEsperados() {
         <button class="esperado-check" onclick="togglePagadoEsperado('${e.key.replace(/'/g, "\\'")}')">✓</button>
         <span style="font-size:20px;flex-shrink:0;opacity:0.6">${CAT_ICONS[e.categoria]||'📦'}</span>
         <div class="esperado-info">
-          <div class="esperado-concepto">${e.concepto}</div>
-          <div class="esperado-meta">${e.categoria} · ${fmtARS(e.pagadoMov?.importe || e.importeProm)} pagado</div>
+          <div class="esperado-concepto">${esc(e.concepto)}</div>
+          <div class="esperado-meta">${esc(e.categoria)} · ${fmtARS(e.pagadoMov?.importe || e.importeProm)} pagado</div>
         </div>
         <span class="esperado-monto" style="color:var(--green)">✓</span>
       </div>
@@ -5963,8 +5966,8 @@ function renderLogros() {
         const ok = desbloqueados.includes(l);
         return `<div class="logro-card ${ok ? 'unlocked' : 'locked'}">
           <span class="logro-emoji">${l.emoji}</span>
-          <div class="logro-titulo">${l.titulo}</div>
-          <div class="logro-desc">${l.desc}</div>
+          <div class="logro-titulo">${esc(l.titulo)}</div>
+          <div class="logro-desc">${esc(l.desc)}</div>
         </div>`;
       }).join('')}
     </div>
@@ -6281,7 +6284,7 @@ function renderTarjetasSelector() {
   const sel = document.getElementById('m-tarjeta-cuota');
   if (!sel) return;
   sel.innerHTML = '<option value="">Sin tarjeta específica</option>' +
-    tarjetas.map(t=>`<option value="${t.id}">${t.nombre} (${t.red||'Visa'} · ${t.tipo==='debito'?'Débito':'Crédito'})</option>`).join('');
+    tarjetas.map(t=>`<option value="${t.id}">${esc(t.nombre)} (${t.red||'Visa'} · ${t.tipo==='debito'?'Débito':'Crédito'})</option>`).join('');
 }
 function toggleFijoModal(){const btn=document.getElementById('toggle-fijo');btn.classList.toggle('on');document.getElementById('fijo-body').style.display=btn.classList.contains('on')?'':'none';}
 function toggleDivisaModal(){const btn=document.getElementById('toggle-divisa');const on=btn.classList.toggle('on');document.getElementById('divisa-body').style.display=on?'':'none';if(on&&DOLAR_RATES.blue>0)document.getElementById('m-divisa-cotiz').value=Math.round(DOLAR_RATES.blue);}
@@ -6364,17 +6367,17 @@ async function loadAdminUsers(){
           const esVencido = u._vencido;
           return `<div class="admin-user-row">
             <div class="admin-user-info">
-              <div class="admin-user-name">${u.displayName}</div>
-              <div class="admin-user-email">${u.displayEmail}</div>
+              <div class="admin-user-name">${esc(u.displayName)}</div>
+              <div class="admin-user-email">${esc(u.displayEmail)}</div>
               ${esVencido ? '<div style="font-size:11px;color:var(--red);font-weight:700">⏰ Acceso vencido</div>' : '<div style="font-size:11px;color:var(--text3)">Solicitud nueva</div>'}
             </div>
             <div class="admin-actions" style="flex-wrap:wrap;gap:4px">
               <button class="btn-secondary" style="font-size:11px;color:var(--accent);border-color:rgba(56,189,248,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',5)">🎁 5 días</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',5)">🎁 5 días</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',30)">✓ 30 días</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',30)">✓ 30 días</button>
               <button class="btn-danger" style="font-size:11px"
-                onclick="eliminarUsuario('${u.id}','${u.displayEmail}')">🗑</button>
+                onclick="eliminarUsuario('${escJs(u.id)}','${escJs(u.displayEmail)}')">🗑</button>
             </div>
           </div>`;
         }).join('')
@@ -6404,28 +6407,28 @@ async function loadAdminUsers(){
           const planInfo = PLANES[planActual] || PLANES.completo;
           return `<div class="admin-user-row">
             <div class="admin-user-info">
-              <div class="admin-user-name">${u.displayName}
-                <span style="display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:100px;color:#0f172a;background:${planInfo.color};margin-left:6px">${planInfo.nombre}</span>
+              <div class="admin-user-name">${esc(u.displayName)}
+                <span style="display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:100px;color:#0f172a;background:${planInfo.color};margin-left:6px">${esc(planInfo.nombre)}</span>
               </div>
-              <div class="admin-user-email">${u.displayEmail}</div>
+              <div class="admin-user-email">${esc(u.displayEmail)}</div>
               <div style="font-size:11px;color:var(--text3);margin-top:1px">${(u.movimientos||[]).length} movimientos · $${planInfo.precio.toLocaleString('es-AR')}/mes</div>
               ${venceInfo}
             </div>
             <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end">
               ${venceBadge}
-              <select onchange="cambiarPlan('${u.id}','${u.displayEmail}',this.value)" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:11px;padding:4px 6px;border-radius:6px;cursor:pointer">
+              <select onchange="cambiarPlan('${escJs(u.id)}','${escJs(u.displayEmail)}',this.value)" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:11px;padding:4px 6px;border-radius:6px;cursor:pointer">
                 <option value="basico" ${planActual==='basico'?'selected':''}>Básico</option>
                 <option value="completo" ${planActual==='completo'?'selected':''}>Completo</option>
                 <option value="personalizado" ${planActual==='personalizado'?'selected':''}>Personalizado</option>
               </select>
               <button class="btn-secondary" style="font-size:11px;color:var(--accent);border-color:rgba(56,189,248,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',5)">+5d</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',5)">+5d</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',30)">+30d</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',30)">+30d</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--yellow);border-color:rgba(251,191,36,0.3)"
-                onclick="revokeUser('${u.id}','${u.displayEmail}')">⏸</button>
+                onclick="revokeUser('${escJs(u.id)}','${escJs(u.displayEmail)}')">⏸</button>
               <button class="btn-danger" style="font-size:11px"
-                onclick="eliminarUsuario('${u.id}','${u.displayEmail}')">🗑</button>
+                onclick="eliminarUsuario('${escJs(u.id)}','${escJs(u.displayEmail)}')">🗑</button>
             </div>
           </div>`;
         }).join('')
@@ -6642,7 +6645,7 @@ function renderPromosCategoria(cat) {
             <div style="flex:1;min-width:0">
               <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:2px">${p.medio}</div>
               <div style="font-size:11px;color:var(--text3)">${p.banco}${p.red&&p.red!=='-'?' · '+p.red:''}${p.tipo&&p.tipo!=='-'?' · '+p.tipo:''}</div>
-              <div style="font-size:11px;color:var(--text2);margin-top:2px">${p.detalle} ${p.tope&&p.tope!=='-'?'· Tope '+p.tope:''}</div>
+              <div style="font-size:11px;color:var(--text2);margin-top:2px">${esc(p.detalle)} ${p.tope&&p.tope!=='-'?'· Tope '+p.tope:''}</div>
             </div>
             ${tieneTarjeta ? '<div style="flex-shrink:0;color:var(--green);font-size:18px" title="Tenés esta tarjeta">✓</div>' : ''}
           </div>`;
@@ -6680,7 +6683,7 @@ function renderMisTarjetasChips() {
   }
   el.innerHTML = tarjetas.map(t =>
     `<span class="badge" style="background:${t.color||'#1d4ed8'}22;color:${t.color||'#38bdf8'};border:1px solid ${t.color||'#1d4ed8'}44;font-size:11px;padding:4px 10px">
-      ${t.tipo==='debito'?'🏧':'💳'} ${t.nombre} · ${t.red||'Visa'}
+      ${t.tipo==='debito'?'🏧':'💳'} ${esc(t.nombre)} · ${t.red||'Visa'}
     </span>`
   ).join('');
 }
@@ -6841,7 +6844,7 @@ function renderPromos(promos, dia) {
               ${p.match?'<span style="background:rgba(74,222,128,0.15);border-radius:4px;padding:2px 6px;font-size:10px;font-weight:700;color:var(--green)">✓ Tu tarjeta</span>':''}
             </div>
             <!-- Detail -->
-            ${p.detalle?`<div style="font-size:10px;color:var(--text3);line-height:1.4;border-top:1px solid var(--border);padding-top:6px;margin-top:2px">${p.detalle}</div>`:''}
+            ${p.detalle?`<div style="font-size:10px;color:var(--text3);line-height:1.4;border-top:1px solid var(--border);padding-top:6px;margin-top:2px">${esc(p.detalle)}</div>`:''}
           </div>`).join('')}
         </div>
       </div>`;
@@ -6976,7 +6979,7 @@ function renderDivisor() {
   const pl = document.getElementById('personas-list');
   if (pl) pl.innerHTML = divisorData.personas.map(p => `
     <div class="wallet-init-row" data-pid="${p.id}">
-      <input type="text" class="mform-input pnombre" value="${p.nombre}" placeholder="Nombre"
+      <input type="text" class="mform-input pnombre" value="${esc(p.nombre)}" placeholder="Nombre"
         style="flex:1;margin-right:8px" oninput="updatePersona(${p.id},'nombre',this.value)">
       <div style="display:flex;align-items:center;gap:6px">
         <span style="font-size:12px;color:var(--text3);white-space:nowrap">$</span>
@@ -6992,7 +6995,7 @@ function renderDivisor() {
   if (gl) gl.innerHTML = divisorData.gastos.length
     ? divisorData.gastos.map(g => `
         <div class="wallet-init-row" data-gid="${g.id}">
-          <input type="text" class="mform-input gnombre" value="${g.nombre}" placeholder="Concepto"
+          <input type="text" class="mform-input gnombre" value="${esc(g.nombre)}" placeholder="Concepto"
             style="flex:1;margin-right:8px" oninput="updateGastoDiv(${g.id},'nombre',this.value)">
           <div style="display:flex;align-items:center;gap:6px">
             <span style="font-size:12px;color:var(--text3)">$</span>
@@ -7035,10 +7038,10 @@ function calcularDivisor() {
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
         <div style="display:flex;align-items:center;gap:10px">
           <div style="width:38px;height:38px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--purple));display:flex;align-items:center;justify-content:center;font-weight:800;color:#0f172a;font-size:16px;flex-shrink:0">
-            ${r.nombre[0].toUpperCase()}
+            ${esc(r.nombre[0].toUpperCase())}
           </div>
           <div>
-            <div style="font-size:14px;font-weight:700;color:var(--text)">${r.nombre}</div>
+            <div style="font-size:14px;font-weight:700;color:var(--text)">${esc(r.nombre)}</div>
             <div style="font-size:11px;color:var(--text3)">Ingresa ${fmtARS(r.ingreso)} · ${Math.round(r.pct*100)}% del total</div>
           </div>
         </div>
@@ -7056,7 +7059,7 @@ function calcularDivisor() {
         <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px">
           ${divisorData.gastos.map(g=>`
             <span style="background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:11px;color:var(--text2)">
-              ${g.nombre}: <b>${fmtARS(Math.round(g.monto*r.pct))}</b>
+              ${esc(g.nombre)}: <b>${fmtARS(Math.round(g.monto*r.pct))}</b>
             </span>`).join('')}
         </div>` : ''}
     </div>`).join('');
@@ -7064,7 +7067,7 @@ function calcularDivisor() {
   expEl.innerHTML = `
     <b>Total a dividir:</b> ${fmtARS(totalGas)}<br>
     <b>Total ingresos:</b> ${fmtARS(totalIng)}<br><br>
-    ${resultados.map(r=>`${r.nombre} gana ${fmtARS(r.ingreso)} = <b>${Math.round(r.pct*100)}%</b> del ingreso → paga <b>${fmtARS(r.monto)}</b>`).join('<br>')}`;
+    ${resultados.map(r=>`${esc(r.nombre)} gana ${fmtARS(r.ingreso)} = <b>${Math.round(r.pct*100)}%</b> del ingreso → paga <b>${fmtARS(r.monto)}</b>`).join('<br>')}`;
 }
 
 // ══════════════════════════════════════════════
@@ -7261,8 +7264,8 @@ function openNotifPanel() {
   const lista = panel.querySelector('#notif-list') || panel;
   const contenido = notifs.length ? notifs.map(n => `
     <div style="padding:12px;background:${n.urgente?'rgba(248,113,113,0.08)':'var(--surface2)'};border:1px solid ${n.urgente?'rgba(248,113,113,0.3)':'var(--border)'};border-radius:var(--radius-sm);margin-bottom:8px;cursor:${n.id?'pointer':'default'}" ${n.id?`onclick="closeNotifPanel();marcarPagado(${n.id})"`:''}>
-      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${n.titulo||n.title||''}</div>
-      <div style="font-size:12px;color:var(--text2)">${n.mensaje||n.desc||''}</div>
+      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${esc(n.titulo||n.title||'')}</div>
+      <div style="font-size:12px;color:var(--text2)">${esc(n.mensaje||n.desc||'')}</div>
     </div>`).join('')
   : '<div style="font-size:13px;color:var(--text3);text-align:center;padding:20px">Sin notificaciones pendientes ✅<br><br><span style="font-size:11px">Las alertas aparecen cuando tenés pagos por vencer, presupuesto al límite o sin cargar gastos hace 5+ días.</span></div>';
 
@@ -7281,8 +7284,8 @@ function openNotifPanel() {
     if (listEl2 && notifs2.length !== notifs.length) {
       listEl2.innerHTML = notifs2.length ? notifs2.map(n => `
         <div style="padding:12px;background:${n.urgente?'rgba(248,113,113,0.08)':'var(--surface2)'};border:1px solid ${n.urgente?'rgba(248,113,113,0.3)':'var(--border)'};border-radius:var(--radius-sm);margin-bottom:8px">
-          <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${n.titulo||n.title||''}</div>
-          <div style="font-size:12px;color:var(--text2)">${n.mensaje||n.desc||''}</div>
+          <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${esc(n.titulo||n.title||'')}</div>
+          <div style="font-size:12px;color:var(--text2)">${esc(n.mensaje||n.desc||'')}</div>
         </div>`).join('') : '<div style="font-size:13px;color:var(--text3);text-align:center;padding:20px">Sin notificaciones pendientes ✅</div>';
     }
   }).catch(()=>{});
@@ -7439,7 +7442,7 @@ function renderDeudas() {
             <span class="deuda-tipo-badge ${d.tipo === 'me_deben' ? 'me-deben' : 'debo'}">${d.tipo === 'me_deben' ? '💚 Me deben' : '🔴 Debo'}</span>
             ${saldada ? '<span style="font-size:11px;color:var(--green);font-weight:700">✅ Saldada</span>' : ''}
           </div>
-          <div class="deuda-nombre">${d.nombre}</div>
+          <div class="deuda-nombre">${esc(d.nombre)}</div>
           <div class="deuda-meta">${d.fecha ? new Date(d.fecha+'T12:00:00').toLocaleDateString('es-AR') : ''}${cuotasInfo}${vencInfo}</div>
         </div>
         <div class="deuda-monto" style="color:${color}">
@@ -7522,7 +7525,7 @@ async function renderPareja() {
   if (pareja.activo && pareja.email) {
     if (emailInput)  emailInput.value  = pareja.email;
     if (nombreInput) nombreInput.value = pareja.nombre;
-    if (status)  status.innerHTML = `<span style="color:var(--green)">✅ Vinculado con ${pareja.nombre} (${pareja.email})</span>`;
+    if (status)  status.innerHTML = `<span style="color:var(--green)">✅ Vinculado con ${esc(pareja.nombre)} (${esc(pareja.email)})</span>`;
     if (desvBtn) desvBtn.style.display = '';
     if (statsCard) statsCard.style.display = '';
     try {
@@ -7569,8 +7572,8 @@ async function renderPareja() {
         <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border2)">
           <div style="width:34px;height:34px;border-radius:var(--radius-sm);background:${txIconBg(m)};display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">${txIcon(m)}</div>
           <div style="flex:1;min-width:0">
-            <div style="font-size:13px;font-weight:600;color:var(--text)">${m.concepto}</div>
-            <div style="font-size:11px;color:var(--text3)">${m._quien} · ${m.categoria} · ${m.fecha}</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(m.concepto)}</div>
+            <div style="font-size:11px;color:var(--text3)">${esc(m._quien)} · ${esc(m.categoria)} · ${m.fecha}</div>
           </div>
           <div style="font-size:13px;font-weight:700;font-family:var(--mono);color:${m.tipo==='Ingreso'?'var(--green)':'var(--red)'};flex-shrink:0">${m.tipo==='Ingreso'?'+':'−'}${fmtARS(m.importe)}</div>
         </div>`).join('') : '<div style="font-size:13px;color:var(--text3);padding:16px 0;text-align:center">Sin movimientos este mes</div>';
@@ -7619,8 +7622,8 @@ function buildContextoFinanciero() {
   const catMap   = {};
   mesMov.filter(m=>m.tipo==='Gasto').forEach(m=>{catMap[m.categoria]=(catMap[m.categoria]||0)+m.importe;});
   const topCats  = Object.entries(catMap).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([c,v])=>`${c}: $${v.toLocaleString('es-AR')}`).join(', ');
-  const metas    = (userData.metas||[]).map(m=>`${m.nombre}: ${Math.round(((m.actual||0)/m.objetivo)*100)}%`).join(', ');
-  const deudas   = (userData.deudas||[]).filter(d=>(d.pagado||0)<d.monto).map(d=>`${d.nombre} ${d.tipo==='me_deben'?'(me deben)':'(debo)'}: $${Math.max(0,d.monto-(d.pagado||0)).toLocaleString('es-AR')}`).join(', ');
+  const metas    = (userData.metas||[]).map(m=>`${esc(m.nombre)}: ${Math.round(((m.actual||0)/m.objetivo)*100)}%`).join(', ');
+  const deudas   = (userData.deudas||[]).filter(d=>(d.pagado||0)<d.monto).map(d=>`${esc(d.nombre)} ${d.tipo==='me_deben'?'(me deben)':'(debo)'}: $${Math.max(0,d.monto-(d.pagado||0)).toLocaleString('es-AR')}`).join(', ');
   const budgets  = Object.entries(userData.budgets||{}).map(([c,l])=>{
     const gastado=mesMov.filter(m=>m.tipo==='Gasto'&&m.categoria===c).reduce((s,m)=>s+m.importe,0);
     return `${c}: $${gastado.toLocaleString('es-AR')}/$${l.toLocaleString('es-AR')} (${Math.round(gastado/l*100)}%)`;
@@ -7807,8 +7810,8 @@ Si hay varios items, listalos todos. Los importes en pesos argentinos como núme
       return `
       <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border2)" id="ticket-item-${i}">
         <div style="flex:1;min-width:0">
-          <div style="font-size:13px;font-weight:600;color:var(--text)">${item.concepto}</div>
-          <div style="font-size:11px;color:var(--text3)">${item.categoria} · <input type="date" value="${fechaItem}" style="background:none;border:none;color:var(--text3);font-family:var(--font);font-size:11px;cursor:pointer" id="ti-fecha-${i}"></div>
+          <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(item.concepto)}</div>
+          <div style="font-size:11px;color:var(--text3)">${esc(item.categoria)} · <input type="date" value="${fechaItem}" style="background:none;border:none;color:var(--text3);font-family:var(--font);font-size:11px;cursor:pointer" id="ti-fecha-${i}"></div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
           <select style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--font);font-size:11px;padding:3px 6px" id="ti-wallet-${i}">
