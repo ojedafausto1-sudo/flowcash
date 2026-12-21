@@ -4161,19 +4161,31 @@ async function saveToFirestore() {
       pareja:         userData.pareja        || {activo:false,email:'',nombre:''},
       email:          currentUser.email
     });
-    enviarBackupSheets().catch(()=>{});
+    programarBackupSheets();
   } catch(e) {
     // No mostrar error al usuario — los datos ya están guardados localmente
     console.warn('saveToFirestore falló, datos guardados localmente:', e);
   }
 }
 
+// Junta varios guardados seguidos en un solo backup (30 s después del último).
+let _backupTimer = null;
+function programarBackupSheets() {
+  if (!SHEETS_BACKUP_URL) return;
+  clearTimeout(_backupTimer);
+  _backupTimer = setTimeout(() => { enviarBackupSheets().catch(()=>{}); }, 30000);
+}
+
 async function enviarBackupSheets() {
   if (!SHEETS_BACKUP_URL || !currentUser) return;
   try {
+    // Apps Script no responde al preflight CORS: con 'application/json' el
+    // navegador nunca mandaba el POST. 'text/plain' + no-cors es una petición
+    // simple que sí llega; doPost lee el JSON igual desde e.postData.contents.
     await fetch(SHEETS_BACKUP_URL, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      mode: 'no-cors',
+      headers: {'Content-Type': 'text/plain;charset=utf-8'},
       body: JSON.stringify({
         action: 'backup',
         email:  currentUser.email,
