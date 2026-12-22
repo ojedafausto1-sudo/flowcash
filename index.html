@@ -4177,7 +4177,7 @@ function programarBackupSheets() {
 }
 
 async function enviarBackupSheets() {
-  if (!SHEETS_BACKUP_URL || !currentUser) return;
+  if (!SHEETS_BACKUP_URL || !currentUser || !FB_TOKEN) return;
   try {
     // Apps Script no responde al preflight CORS: con 'application/json' el
     // navegador nunca mandaba el POST. 'text/plain' + no-cors es una petición
@@ -4188,6 +4188,7 @@ async function enviarBackupSheets() {
       headers: {'Content-Type': 'text/plain;charset=utf-8'},
       body: JSON.stringify({
         action: 'backup',
+        idToken: FB_TOKEN, // el script saca de acá el uid y el email
         email:  currentUser.email,
         uid:    currentUser.uid,
         version: '2',
