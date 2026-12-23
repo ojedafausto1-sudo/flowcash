@@ -3501,6 +3501,32 @@ let   SHEETS_BACKUP_URL  = localStorage.getItem('fc_backup_url') || '';
 let   PROMOS_WORKER_URL  = localStorage.getItem('fc_promos_url') || '';
 
 // ── Auth ─────────────────────────────────────
+// El token de Firebase dura 1 hora. Se guarda el refreshToken para renovarlo solo;
+// si no, los guardados empezaban a fallar en silencio después de la primera hora.
+let FB_REFRESH = null, FB_EXP = 0, _renovando = null;
+function guardarSesion(refresh, expiresIn) {
+  if (refresh) FB_REFRESH = refresh;
+  FB_EXP = Date.now() + (Number(expiresIn) || 3600) * 1000 - 100000;
+  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: FB_EXP, r: FB_REFRESH}));
+}
+// Deja FB_TOKEN vigente. Si no hay red lanza error (y el cambio queda pendiente).
+async function asegurarToken() {
+  if (!FB_REFRESH || Date.now() < FB_EXP) return;
+  if (!_renovando) _renovando = (async () => {
+    const pedido = FB_REFRESH;
+    const r = await fetch(`https://securetoken.googleapis.com/v1/token?key=${FB_KEY}`, {
+      method: 'POST', headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(pedido)}`
+    });
+    if (!r.ok) throw new Error('No se pudo renovar la sesión: ' + r.status);
+    const d = await r.json();
+    if (FB_REFRESH !== pedido) return; // cerró sesión mientras tanto
+    FB_TOKEN = d.id_token;
+    guardarSesion(d.refresh_token, d.expires_in);
+  })().finally(() => { _renovando = null; });
+  await _renovando;
+}
+
 async function fbSignIn(email, password) {
   const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FB_KEY}`, {
     method: 'POST', headers: {'Content-Type':'application/json'},
@@ -3515,7 +3541,7 @@ async function fbSignIn(email, password) {
   }
   FB_TOKEN = d.idToken;
   FB_USER  = {uid: d.localId, email: d.email};
-  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: Date.now()+3500000}));
+  guardarSesion(d.refreshToken, d.expiresIn);
   return FB_USER;
 }
 
@@ -3533,20 +3559,22 @@ async function fbRegister(email, password) {
   }
   FB_TOKEN = d.idToken;
   FB_USER  = {uid: d.localId, email: d.email};
-  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: Date.now()+3500000}));
+  guardarSesion(d.refreshToken, d.expiresIn);
   return FB_USER;
 }
 
 function fbSignOut() {
-  FB_TOKEN = null; FB_USER = null;
+  FB_TOKEN = null; FB_USER = null; FB_REFRESH = null; FB_EXP = 0;
   localStorage.removeItem('fc_s');
 }
 
 function fbRestoreSession() {
   try {
     const s = JSON.parse(localStorage.getItem('fc_s') || 'null');
-    if (s && s.e > Date.now()) {
+    if (s && (s.e > Date.now() || s.r)) {
       FB_TOKEN = s.t;
+      FB_REFRESH = s.r || null;
+      FB_EXP = s.e;
       FB_USER  = s.u;
       return s.u;
     }
@@ -3568,15 +3596,19 @@ function escJs(v){return esc(String(v??'').replace(/\\/g,'\\\\').replace(/'/g,"\
 // ── Firestore ────────────────────────────────
 async function fsGet(col, id) {
   if (!FB_TOKEN) return null;
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}/${id}`, {headers:{Authorization:`Bearer ${FB_TOKEN}`}});
-  if (r.status === 404) return null;
-  if (!r.ok) return null;
+  if (r.status === 404) return null; // no existe
+  // Un error del servidor NO es "no existe": devolver null acá hacía que la app
+  // tratara al usuario como nuevo y le pisara los datos con una cuenta vacía.
+  if (!r.ok) throw new Error(`fsGet ${col}: ${r.status}`);
   const d = await r.json();
   return fsFrom(d.fields || {});
 }
 
 async function fsSet(col, id, obj) {
   if (!FB_TOKEN) throw new Error('not auth');
+  await asegurarToken();
   const fields = fsTo(obj);
   // PATCH with updateMask = partial update (merge behavior)
   const mask = Object.keys(fields).map(k => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
@@ -3613,6 +3645,7 @@ async function registrarEnIndice(user) {
 
 async function fsDelete(col, id) {
   if (!FB_TOKEN) throw new Error('not auth');
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}/${id}`, {
     method: 'DELETE',
     headers: {Authorization:`Bearer ${FB_TOKEN}`}
@@ -3622,6 +3655,7 @@ async function fsDelete(col, id) {
 
 async function fsList(col) {
   if (!FB_TOKEN) return [];
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}`, {headers:{Authorization:`Bearer ${FB_TOKEN}`}});
   if (!r.ok) return [];
   const d = await r.json();
@@ -4049,11 +4083,18 @@ async function doRegister() {
   }
 }
 
-function doLogout() {
+async function doLogout() {
+  // Último intento de subir lo pendiente: al salir se borra la copia local
+  if (hayPendientes()) {
+    await saveToFirestore();
+    if (hayPendientes() && !confirm('Hay cambios que todavía no se subieron a la nube. Si salís ahora se pierden. ¿Salir igual?')) return;
+  }
   fbSignOut();
+  currentUser = null;
   // Limpiar cache local
   localStorage.removeItem('fc_userdata');
   localStorage.removeItem('fc_user_profile');
+  localStorage.removeItem('fc_pendiente');
   userData = {movimientos:[],budgets:{},customCats:null,customWallets:null,walletInitials:{},metas:[],tarjetas:[],sharedWith:{},deudas:[],pareja:{activo:false,email:'',nombre:''}};
   document.getElementById('app').style.display = 'none';
   document.getElementById('auth-screen').style.display = 'flex';
@@ -4065,8 +4106,9 @@ window.addEventListener('online', async () => {
   if (!currentUser || !FB_TOKEN) return;
   showToast('🌐 Conexión restaurada — sincronizando...');
   try {
-    await saveToFirestore();
-    showToast('✅ Datos sincronizados');
+    await loadFromFirestore();
+    renderAll();
+    if (!hayPendientes()) showToast('✅ Datos sincronizados');
   } catch(e) { console.warn('sync error:', e); }
 });
 
@@ -4097,6 +4139,9 @@ function loadLocalCache() {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
     if (!raw) return false;
+    // La copia local tiene que ser de esta cuenta, no de otra usada en el mismo dispositivo
+    const dueno = getCachedUser();
+    if (currentUser && dueno && dueno.uid !== currentUser.uid) return false;
     const d = JSON.parse(raw);
     userData.name           = d.name           || '';
     userData.movimientos    = d.movimientos    || [];
@@ -4111,6 +4156,18 @@ function loadLocalCache() {
     userData.pareja         = d.pareja         || {activo:false,email:'',nombre:''};
     return true;
   } catch(e) { return false; }
+}
+
+// Marca de "hay cambios que todavía no llegaron a la nube" (guarda el uid)
+const PEND_KEY = 'fc_pendiente';
+function hayPendientes() { return !!currentUser && localStorage.getItem(PEND_KEY) === currentUser.uid; }
+function marcarPendiente(si) {
+  try { si ? localStorage.setItem(PEND_KEY, currentUser.uid) : localStorage.removeItem(PEND_KEY); } catch(e) {}
+}
+// Une los movimientos de la nube con los locales; si están en los dos, gana el local.
+function unirMovimientos(nube, local) {
+  const ids = new Set((local || []).map(m => String(m.id)));
+  return [...(nube || []).filter(m => !ids.has(String(m.id))), ...(local || [])];
 }
 
 function getCachedUser() {
@@ -4130,11 +4187,17 @@ function isOnline() {
 async function loadFromFirestore() {
   if (!currentUser) return;
   // Cargar cache local primero (respuesta inmediata)
-  loadLocalCache();
+  const hayCache = loadLocalCache();
   // Si hay internet, sincronizar con Firebase en background
   if (!isOnline()) return;
   try {
     const d = await fsGet('users', currentUser.uid);
+    if (d && hayCache && hayPendientes()) {
+      // Quedaron cambios sin subir: no pisarlos con la nube, sumarlos y subir todo
+      userData.movimientos = unirMovimientos(d.movimientos, userData.movimientos);
+      await saveToFirestore();
+      return;
+    }
     if (d) {
       userData.name           = d.name           || currentUser.email?.split('@')[0] || '';
       userData.movimientos    = d.movimientos    || [];
@@ -4151,7 +4214,8 @@ async function loadFromFirestore() {
     }
   } catch(e) {
     console.warn('loadFromFirestore falló, usando cache local:', e);
-    // Ya cargamos el cache al principio, no hacer nada más
+    // Sin copia local no se puede entrar: guardar encima dejaría la cuenta vacía
+    if (!hayCache) throw e;
   }
 }
 
@@ -4159,8 +4223,10 @@ async function saveToFirestore() {
   if (!currentUser) return;
   // Guardar en localStorage SIEMPRE (funciona offline)
   saveLocalCache();
+  marcarPendiente(true); // hasta que la nube confirme
   // Sincronizar con Firebase solo si hay internet
   if (!isOnline()) return;
+  const guardado = localStorage.getItem(CACHE_KEY);
   try {
     await fsSet('users', currentUser.uid, {
       movimientos:    userData.movimientos   || [],
@@ -4175,6 +4241,7 @@ async function saveToFirestore() {
       pareja:         userData.pareja        || {activo:false,email:'',nombre:''},
       email:          currentUser.email
     });
+    if (currentUser && localStorage.getItem(CACHE_KEY) === guardado) marcarPendiente(false);
     enviarBackupSheets().catch(()=>{});
   } catch(e) {
     // No mostrar error al usuario — los datos ya están guardados localmente
@@ -4300,8 +4367,11 @@ async function handleAuthUser(user) {
       showToast('⚠️ Sin conexión con servidor — usando datos locales');
       return;
     }
-    if (user.email === ADMIN_EMAIL) { launchApp(); return; }
     showAuthScreen();
+    const errEl = document.getElementById('login-error');
+    if (errEl) errEl.textContent = 'No pudimos leer tus datos. Están a salvo: probá de nuevo en unos minutos.';
+    const btn = document.getElementById('login-btn') || document.querySelector('#tab-login .btn-auth');
+    if (btn) { btn.disabled = false; btn.textContent = 'Ingresar'; }
   }
 }
 
@@ -7118,9 +7188,8 @@ async function sendNotifToAdmin(titulo, mensaje) {
 
 async function guardarConfigGlobal(nuevoCampo) {
   try {
-    // Leer config actual
-    let existing = {};
-    try { existing = await fsGet('config', 'global') || {}; } catch(e) {}
+    // Leer config actual (si falla la lectura no se guarda, para no perder las otras claves)
+    const existing = await fsGet('config', 'global') || {};
     // Merge y guardar
     const merged = {...existing, ...nuevoCampo};
     // Try PATCH first, then POST if not found
@@ -7529,7 +7598,9 @@ async function renderPareja() {
     if (desvBtn) desvBtn.style.display = '';
     if (statsCard) statsCard.style.display = '';
     try {
-      const parejaData = pareja.uid ? await fsGet('users', pareja.uid) : null;
+      // Solo se puede leer si la otra persona también te vinculó
+      const parejaData = pareja.uid ? await fsGet('users', pareja.uid).catch(() => null) : null;
+      if (!parejaData && status) status.innerHTML = `<span style="color:var(--text3)">⏳ Falta que ${esc(pareja.nombre)} también te vincule desde su cuenta. Mientras tanto ves solo tus números.</span>`;
       const misMovs    = userData.movimientos || [];
       const parejMovs  = parejaData ? (parejaData.movimientos || []) : [];
       const hoy = new Date();

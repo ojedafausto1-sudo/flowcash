@@ -1,0 +1,29 @@
+// Prueba con Firebase simulado: node tests/datos.test.mjs index.html (necesita playwright)
+import pw from 'playwright'; import path from 'path';
+const file=path.resolve(process.argv[2]||'index.html'); const b=await pw.chromium.launch(process.env.CHROMIUM?{executablePath:process.env.CHROMIUM}:{}); let ok=0,bad=0; const t=(n,c)=>{c?ok++:bad++;console.log(c?'  OK ':'  MAL',n)};
+const val=v=>v.stringValue??v.doubleValue??v.integerValue??v.booleanValue??(v.arrayValue?(v.arrayValue.values||[]).map(val):v.mapValue?from(v.mapValue.fields||{}):null); const from=f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,val(v)]));
+const mov=(id)=>({mapValue:{fields:{id:{doubleValue:id},fecha:{stringValue:'2026-12-01'},tipo:{stringValue:'Gasto'},importe:{doubleValue:100},categoria:{stringValue:'x'},concepto:{stringValue:'c'+id}}}});
+async function mundo(){ const db={users:{u1:{status:{stringValue:'approved'},email:{stringValue:'a@x.com'},movimientos:{arrayValue:{values:[mov(1),mov(2),mov(3)]}}}},userIndex:{},config:{},notifications:{}}; const st={getUsers:200,patch:200,valid:'T1',n:1,offline:false,db};
+ const ctx=await b.newContext(); await ctx.route(/^http/, async r=>{const q=r.request(),u=new URL(q.url()); const J=(s,o)=>r.fulfill({status:s,contentType:'application/json',headers:{'access-control-allow-origin':'*','access-control-allow-headers':'*','access-control-allow-methods':'*'},body:JSON.stringify(o)});
+  if(q.method()==='OPTIONS')return J(200,{}); if(st.offline)return r.abort();
+  if(u.host.startsWith('identitytoolkit')){st.valid='T'+(++st.n);const m=JSON.parse(q.postData()).email;return J(200,{idToken:st.valid,localId:m[0]==='a'?'u1':'u2',email:m,refreshToken:'R',expiresIn:'3600'})}
+  if(u.host.startsWith('securetoken')){st.valid='T'+(++st.n);return J(200,{id_token:st.valid,refresh_token:'R',expires_in:'3600'})}
+  if(u.host.startsWith('firestore')){ if((q.headers().authorization||'')!=='Bearer '+st.valid)return J(401,{}); const [,col,id]=decodeURIComponent(u.pathname).match(/documents\/([^/]+)\/?(.*)$/);
+   if(q.method()==='GET'){ if(!id)return J(200,{documents:[]}); if(col==='users'&&st.getUsers!==200)return J(st.getUsers,{}); const d=db[col]?.[id]; return d?J(200,{name:'x/'+id,fields:d}):J(404,{})}
+   if(q.method()==='PATCH'){ if(st.patch!==200)return J(st.patch,{}); const f=JSON.parse(q.postData()).fields; db[col][id]={...(db[col][id]||{}),...f}; return J(200,{})}
+   return J(st.patch===200?409:st.patch,{}) }
+  return r.abort()});
+ const p=await ctx.newPage(); st.errs=[]; p.on('pageerror',e=>st.errs.push(e.message)); p.on('dialog',d=>{st.dialog=d.message();d.dismiss()});
+ st.p=p; st.go=async()=>{await p.goto('file://'+file);await p.waitForTimeout(700)}; st.login=async(m='a@x.com')=>{await p.evaluate(async m=>{document.getElementById('login-email').value=m;document.getElementById('login-pass').value='123456';await doLogin()},m);await p.waitForTimeout(300)};
+ st.nube=(id='u1')=>val(db.users[id]?.movimientos||{arrayValue:{}}).map(m=>m.id); st.add=async id=>{await p.evaluate(async id=>{userData.movimientos.push({id,fecha:'2026-12-02',tipo:'Gasto',importe:5,categoria:'x',concepto:'n'});await saveToFirestore()},id)}; st.app=()=>p.evaluate(()=>document.getElementById('app').style.display!=='none'&&document.getElementById('auth-screen').style.display==='none'); await st.go(); return st}
+let w;
+console.log('1 uso normal'); w=await mundo(); await w.login(); t('entra con 3',(await w.p.evaluate(()=>userData.movimientos.length))===3); await w.add(4); t('guarda 4',w.nube().join()==='1,2,3,4'); t('sin errores JS '+w.errs,!w.errs.length);
+console.log('2 servidor caído (503) al entrar en equipo nuevo'); w=await mundo(); w.getUsers=503; await w.login(); t('la nube sigue intacta',w.nube().join()==='1,2,3'); 
+w.getUsers=200; await w.p.evaluate(()=>{}); if(await w.app()) await w.add(9); t('y después también',['1,2,3','1,2,3,9'].includes(w.nube().join())); t('aún aprobado',val(w.db.users.u1.status)==='approved');
+console.log('3 token vencido con la app abierta'); w=await mundo(); await w.login(); await w.p.evaluate(()=>{try{FB_EXP=0}catch(e){}}); w.valid='OTRO'; await w.add(5); await w.go(); if(!(await w.app())) await w.login(); await w.p.waitForTimeout(300); t('no se pierde el movimiento 5',w.nube().includes(5)&&(await w.p.evaluate(()=>userData.movimientos.some(m=>m.id==5))));
+console.log('4 guardado falla (500), otro equipo agrega 7, vuelve a entrar'); w=await mundo(); await w.login(); w.patch=500; await w.add(6); w.patch=200; w.db.users.u1.movimientos.arrayValue.values.push(mov(7)); await w.go(); if(!(await w.app())) await w.login(); await w.p.waitForTimeout(300); t('quedan los dos: '+w.nube(),w.nube().includes(6)&&w.nube().includes(7)&&w.nube().length===5);
+console.log('5 otra cuenta en el mismo equipo'); w=await mundo(); w.db.users.u2={status:{stringValue:'approved'},email:{stringValue:'b@x.com'},movimientos:{arrayValue:{values:[mov(50)]}}}; await w.login(); await w.p.evaluate(()=>localStorage.removeItem('fc_s')); await w.go(); await w.login('b@x.com'); t('ve solo lo suyo',(await w.p.evaluate(()=>userData.movimientos.map(m=>m.id).join()))==='50'); t('nube de A intacta',w.nube('u1').join()==='1,2,3');
+console.log('6 usuario nuevo'); w=await mundo(); await w.login('b@x.com'); t('queda pendiente',val(w.db.users.u2?.status||{})==='pending');
+console.log('7 salir'); w=await mundo(); await w.login(); await w.p.evaluate(()=>doLogout()); await w.p.waitForTimeout(200); t('sale y limpia',!(await w.app())&&(await w.p.evaluate(()=>!localStorage.getItem('fc_userdata')&&!localStorage.getItem('fc_s'))));
+w=await mundo(); await w.login(); w.patch=500; await w.add(8); await w.p.evaluate(()=>doLogout()); t('con cambios sin subir, avisa antes',!!w.dialog);
+console.log(ok+' ok, '+bad+' mal'); await b.close(); process.exit(bad?1:0);

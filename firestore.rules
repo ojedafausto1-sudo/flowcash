@@ -41,8 +41,9 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // la app hoy no le escribe avisos al admin desde otras cuentas: solo el admin los toca
     match /notifications/{doc} {
-      allow read, write: if signedIn();
+      allow read, write: if isAdmin();
     }
   }
 }
