@@ -3501,6 +3501,32 @@ let   SHEETS_BACKUP_URL  = localStorage.getItem('fc_backup_url') || '';
 let   PROMOS_WORKER_URL  = localStorage.getItem('fc_promos_url') || '';
 
 // ── Auth ─────────────────────────────────────
+// El token de Firebase dura 1 hora. Se guarda el refreshToken para renovarlo solo;
+// si no, los guardados empezaban a fallar en silencio después de la primera hora.
+let FB_REFRESH = null, FB_EXP = 0, _renovando = null;
+function guardarSesion(refresh, expiresIn) {
+  if (refresh) FB_REFRESH = refresh;
+  FB_EXP = Date.now() + (Number(expiresIn) || 3600) * 1000 - 100000;
+  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: FB_EXP, r: FB_REFRESH}));
+}
+// Deja FB_TOKEN vigente. Si no hay red lanza error (y el cambio queda pendiente).
+async function asegurarToken() {
+  if (!FB_REFRESH || Date.now() < FB_EXP) return;
+  if (!_renovando) _renovando = (async () => {
+    const pedido = FB_REFRESH;
+    const r = await fetch(`https://securetoken.googleapis.com/v1/token?key=${FB_KEY}`, {
+      method: 'POST', headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(pedido)}`
+    });
+    if (!r.ok) throw new Error('No se pudo renovar la sesión: ' + r.status);
+    const d = await r.json();
+    if (FB_REFRESH !== pedido) return; // cerró sesión mientras tanto
+    FB_TOKEN = d.id_token;
+    guardarSesion(d.refresh_token, d.expires_in);
+  })().finally(() => { _renovando = null; });
+  await _renovando;
+}
+
 async function fbSignIn(email, password) {
   const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FB_KEY}`, {
     method: 'POST', headers: {'Content-Type':'application/json'},
@@ -3515,7 +3541,7 @@ async function fbSignIn(email, password) {
   }
   FB_TOKEN = d.idToken;
   FB_USER  = {uid: d.localId, email: d.email};
-  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: Date.now()+3500000}));
+  guardarSesion(d.refreshToken, d.expiresIn);
   return FB_USER;
 }
 
@@ -3533,20 +3559,22 @@ async function fbRegister(email, password) {
   }
   FB_TOKEN = d.idToken;
   FB_USER  = {uid: d.localId, email: d.email};
-  localStorage.setItem('fc_s', JSON.stringify({t: FB_TOKEN, u: FB_USER, e: Date.now()+3500000}));
+  guardarSesion(d.refreshToken, d.expiresIn);
   return FB_USER;
 }
 
 function fbSignOut() {
-  FB_TOKEN = null; FB_USER = null;
+  FB_TOKEN = null; FB_USER = null; FB_REFRESH = null; FB_EXP = 0;
   localStorage.removeItem('fc_s');
 }
 
 function fbRestoreSession() {
   try {
     const s = JSON.parse(localStorage.getItem('fc_s') || 'null');
-    if (s && s.e > Date.now()) {
+    if (s && (s.e > Date.now() || s.r)) {
       FB_TOKEN = s.t;
+      FB_REFRESH = s.r || null;
+      FB_EXP = s.e;
       FB_USER  = s.u;
       return s.u;
     }
@@ -3562,18 +3590,25 @@ function fbRestoreSession() {
   return null;
 }
 
+// Escapa texto que escriben los usuarios antes de meterlo en innerHTML (evita XSS entre usuarios y en el panel de admin)
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function escJs(v){return esc(String(v??'').replace(/\\/g,'\\\\').replace(/'/g,"\\'"));}
 // ── Firestore ────────────────────────────────
 async function fsGet(col, id) {
   if (!FB_TOKEN) return null;
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}/${id}`, {headers:{Authorization:`Bearer ${FB_TOKEN}`}});
-  if (r.status === 404) return null;
-  if (!r.ok) return null;
+  if (r.status === 404) return null; // no existe
+  // Un error del servidor NO es "no existe": devolver null acá hacía que la app
+  // tratara al usuario como nuevo y le pisara los datos con una cuenta vacía.
+  if (!r.ok) throw new Error(`fsGet ${col}: ${r.status}`);
   const d = await r.json();
   return fsFrom(d.fields || {});
 }
 
 async function fsSet(col, id, obj) {
   if (!FB_TOKEN) throw new Error('not auth');
+  await asegurarToken();
   const fields = fsTo(obj);
   // PATCH with updateMask = partial update (merge behavior)
   const mask = Object.keys(fields).map(k => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
@@ -3597,8 +3632,20 @@ async function fsSet(col, id, obj) {
   return true;
 }
 
+// Índice email -> uid (colección userIndex): permite encontrar a otro usuario sin listar a todos.
+function emailKey(email) { return encodeURIComponent(String(email || '').trim().toLowerCase()); }
+async function uidByEmail(email) {
+  const d = await fsGet('userIndex', emailKey(email));
+  return d && d.uid ? d.uid : null;
+}
+async function registrarEnIndice(user) {
+  if (!user || !user.email) return;
+  try { await fsSet('userIndex', emailKey(user.email), { uid: user.uid }); } catch (e) { console.warn('userIndex:', e); }
+}
+
 async function fsDelete(col, id) {
   if (!FB_TOKEN) throw new Error('not auth');
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}/${id}`, {
     method: 'DELETE',
     headers: {Authorization:`Bearer ${FB_TOKEN}`}
@@ -3608,6 +3655,7 @@ async function fsDelete(col, id) {
 
 async function fsList(col) {
   if (!FB_TOKEN) return [];
+  await asegurarToken();
   const r = await fetch(`${FS_URL}/${col}`, {headers:{Authorization:`Bearer ${FB_TOKEN}`}});
   if (!r.ok) return [];
   const d = await r.json();
@@ -4035,11 +4083,18 @@ async function doRegister() {
   }
 }
 
-function doLogout() {
+async function doLogout() {
+  // Último intento de subir lo pendiente: al salir se borra la copia local
+  if (hayPendientes()) {
+    await saveToFirestore();
+    if (hayPendientes() && !confirm('Hay cambios que todavía no se subieron a la nube. Si salís ahora se pierden. ¿Salir igual?')) return;
+  }
   fbSignOut();
+  currentUser = null;
   // Limpiar cache local
   localStorage.removeItem('fc_userdata');
   localStorage.removeItem('fc_user_profile');
+  localStorage.removeItem('fc_pendiente');
   userData = {movimientos:[],budgets:{},customCats:null,customWallets:null,walletInitials:{},metas:[],tarjetas:[],sharedWith:{},deudas:[],pareja:{activo:false,email:'',nombre:''}};
   document.getElementById('app').style.display = 'none';
   document.getElementById('auth-screen').style.display = 'flex';
@@ -4051,8 +4106,9 @@ window.addEventListener('online', async () => {
   if (!currentUser || !FB_TOKEN) return;
   showToast('🌐 Conexión restaurada — sincronizando...');
   try {
-    await saveToFirestore();
-    showToast('✅ Datos sincronizados');
+    await loadFromFirestore();
+    renderAll();
+    if (!hayPendientes()) showToast('✅ Datos sincronizados');
   } catch(e) { console.warn('sync error:', e); }
 });
 
@@ -4083,6 +4139,9 @@ function loadLocalCache() {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
     if (!raw) return false;
+    // La copia local tiene que ser de esta cuenta, no de otra usada en el mismo dispositivo
+    const dueno = getCachedUser();
+    if (currentUser && dueno && dueno.uid !== currentUser.uid) return false;
     const d = JSON.parse(raw);
     userData.name           = d.name           || '';
     userData.movimientos    = d.movimientos    || [];
@@ -4097,6 +4156,18 @@ function loadLocalCache() {
     userData.pareja         = d.pareja         || {activo:false,email:'',nombre:''};
     return true;
   } catch(e) { return false; }
+}
+
+// Marca de "hay cambios que todavía no llegaron a la nube" (guarda el uid)
+const PEND_KEY = 'fc_pendiente';
+function hayPendientes() { return !!currentUser && localStorage.getItem(PEND_KEY) === currentUser.uid; }
+function marcarPendiente(si) {
+  try { si ? localStorage.setItem(PEND_KEY, currentUser.uid) : localStorage.removeItem(PEND_KEY); } catch(e) {}
+}
+// Une los movimientos de la nube con los locales; si están en los dos, gana el local.
+function unirMovimientos(nube, local) {
+  const ids = new Set((local || []).map(m => String(m.id)));
+  return [...(nube || []).filter(m => !ids.has(String(m.id))), ...(local || [])];
 }
 
 function getCachedUser() {
@@ -4116,11 +4187,17 @@ function isOnline() {
 async function loadFromFirestore() {
   if (!currentUser) return;
   // Cargar cache local primero (respuesta inmediata)
-  loadLocalCache();
+  const hayCache = loadLocalCache();
   // Si hay internet, sincronizar con Firebase en background
   if (!isOnline()) return;
   try {
     const d = await fsGet('users', currentUser.uid);
+    if (d && hayCache && hayPendientes()) {
+      // Quedaron cambios sin subir: no pisarlos con la nube, sumarlos y subir todo
+      userData.movimientos = unirMovimientos(d.movimientos, userData.movimientos);
+      await saveToFirestore();
+      return;
+    }
     if (d) {
       userData.name           = d.name           || currentUser.email?.split('@')[0] || '';
       userData.movimientos    = d.movimientos    || [];
@@ -4137,7 +4214,8 @@ async function loadFromFirestore() {
     }
   } catch(e) {
     console.warn('loadFromFirestore falló, usando cache local:', e);
-    // Ya cargamos el cache al principio, no hacer nada más
+    // Sin copia local no se puede entrar: guardar encima dejaría la cuenta vacía
+    if (!hayCache) throw e;
   }
 }
 
@@ -4145,8 +4223,10 @@ async function saveToFirestore() {
   if (!currentUser) return;
   // Guardar en localStorage SIEMPRE (funciona offline)
   saveLocalCache();
+  marcarPendiente(true); // hasta que la nube confirme
   // Sincronizar con Firebase solo si hay internet
   if (!isOnline()) return;
+  const guardado = localStorage.getItem(CACHE_KEY);
   try {
     await fsSet('users', currentUser.uid, {
       movimientos:    userData.movimientos   || [],
@@ -4161,21 +4241,35 @@ async function saveToFirestore() {
       pareja:         userData.pareja        || {activo:false,email:'',nombre:''},
       email:          currentUser.email
     });
-    enviarBackupSheets().catch(()=>{});
+    if (currentUser && localStorage.getItem(CACHE_KEY) === guardado) marcarPendiente(false);
+    programarBackupSheets();
   } catch(e) {
     // No mostrar error al usuario — los datos ya están guardados localmente
     console.warn('saveToFirestore falló, datos guardados localmente:', e);
   }
 }
 
+// Junta varios guardados seguidos en un solo backup (30 s después del último).
+let _backupTimer = null;
+function programarBackupSheets() {
+  if (!SHEETS_BACKUP_URL) return;
+  clearTimeout(_backupTimer);
+  _backupTimer = setTimeout(() => { enviarBackupSheets().catch(()=>{}); }, 30000);
+}
+
 async function enviarBackupSheets() {
-  if (!SHEETS_BACKUP_URL || !currentUser) return;
+  if (!SHEETS_BACKUP_URL || !currentUser || !FB_TOKEN) return;
   try {
+    // Apps Script no responde al preflight CORS: con 'application/json' el
+    // navegador nunca mandaba el POST. 'text/plain' + no-cors es una petición
+    // simple que sí llega; doPost lee el JSON igual desde e.postData.contents.
     await fetch(SHEETS_BACKUP_URL, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      mode: 'no-cors',
+      headers: {'Content-Type': 'text/plain;charset=utf-8'},
       body: JSON.stringify({
         action: 'backup',
+        idToken: FB_TOKEN, // el script saca de acá el uid y el email
         email:  currentUser.email,
         uid:    currentUser.uid,
         version: '2',
@@ -4251,6 +4345,7 @@ async function handleAuthUser(user) {
 
   // ── Con internet: verificar en Firebase ──────
   try {
+    registrarEnIndice(user);
     let data = await fsGet('users', user.uid);
     if (!data) {
       const status = user.email === ADMIN_EMAIL ? 'approved' : 'pending';
@@ -4285,8 +4380,11 @@ async function handleAuthUser(user) {
       showToast('⚠️ Sin conexión con servidor — usando datos locales');
       return;
     }
-    if (user.email === ADMIN_EMAIL) { launchApp(); return; }
     showAuthScreen();
+    const errEl = document.getElementById('login-error');
+    if (errEl) errEl.textContent = 'No pudimos leer tus datos. Están a salvo: probá de nuevo en unos minutos.';
+    const btn = document.getElementById('login-btn') || document.querySelector('#tab-login .btn-auth');
+    if (btn) { btn.disabled = false; btn.textContent = 'Ingresar'; }
   }
 }
 
@@ -4685,8 +4783,8 @@ function buildTxHTML(tx, selectable) {
     ${cb}
     <div class="tx-icon" style="background:${txIconBg(tx)}">${txIcon(tx)}</div>
     <div class="tx-info">
-      <div class="tx-name">${tx.concepto}</div>
-      <div class="tx-meta"><span>${tx.categoria}</span>·<span>${tx.billetera||''}</span>·<span>${tx.fecha}</span><span class="badge ${tx.estado==='Pagado'?'badge-paid':'badge-pending'}">${tx.estado}</span>${tx.vencimiento && tx.estado==='Pendiente' ? (() => {
+      <div class="tx-name">${esc(tx.concepto)}</div>
+      <div class="tx-meta"><span>${esc(tx.categoria)}</span>·<span>${tx.billetera||''}</span>·<span>${tx.fecha}</span><span class="badge ${tx.estado==='Pagado'?'badge-paid':'badge-pending'}">${tx.estado}</span>${tx.vencimiento && tx.estado==='Pendiente' ? (() => {
     const diff = Math.ceil((new Date(tx.vencimiento) - new Date()) / (1000*60*60*24));
     const color = diff < 0 ? 'var(--red)' : diff <= 3 ? 'var(--yellow)' : 'var(--text3)';
     const label = diff < 0 ? `Venció hace ${Math.abs(diff)}d` : diff === 0 ? 'Vence hoy' : `Vence en ${diff}d`;
@@ -4797,7 +4895,7 @@ function renderCuotas(){
     const done=txs.filter(t=>t.estado==='Pagado').length,pend=txs.filter(t=>t.estado==='Pendiente').length;
     const pagas=desde-1+done,pct=Math.round(pagas/tot*100);
     const color=pct>=100?'var(--green)':pct>=50?'var(--accent)':'var(--yellow)';
-    return `<div class="cuota-card"><div class="cuota-header"><div><div class="cuota-name">${txIcon(first)} ${base}</div><div class="cuota-meta">${first.categoria}·${first.billetera}</div></div><div style="text-align:right"><div class="cuota-amount">${fmtARS(first.importe)}/cuota</div>${pend>0?`<div class="cuota-debt">Deuda:${fmtARS(first.importe*pend)}</div>`:''}</div></div><div class="budget-bar-bg"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div><div class="cuota-progress"><span>${pagas} de ${tot}</span><span>Resta:${fmtARS(first.importe*(tot-pagas))}</span></div></div>`;
+    return `<div class="cuota-card"><div class="cuota-header"><div><div class="cuota-name">${txIcon(first)} ${base}</div><div class="cuota-meta">${esc(first.categoria)}·${first.billetera}</div></div><div style="text-align:right"><div class="cuota-amount">${fmtARS(first.importe)}/cuota</div>${pend>0?`<div class="cuota-debt">Deuda:${fmtARS(first.importe*pend)}</div>`:''}</div></div><div class="budget-bar-bg"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div><div class="cuota-progress"><span>${pagas} de ${tot}</span><span>Resta:${fmtARS(first.importe*(tot-pagas))}</span></div></div>`;
   }).join('');
 }
 
@@ -5166,7 +5264,7 @@ function renderTarjetas() {
     return `<div class="tarjeta-card">
       <div class="tarjeta-chip" style="background:${t.color||'#1d4ed8'}">${isCredito?'💳':'🏧'}</div>
       <div class="tarjeta-info">
-        <div class="tarjeta-name">${t.nombre}</div>
+        <div class="tarjeta-name">${esc(t.nombre)}</div>
         <div class="tarjeta-dates">
           ${t.red||'Visa'} · ${isCredito?'Crédito':'Débito'} · ${t.billetera||'—'}
         </div>
@@ -5198,7 +5296,7 @@ function renderMetas(){
     return `<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border2)">
       <span style="font-size:20px">${m.icon||'🎯'}</span>
       <div style="flex:1;min-width:0">
-        <div style="font-size:13px;font-weight:600;color:var(--text)">${m.nombre}</div>
+        <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(m.nombre)}</div>
         <div class="budget-bar-bg" style="margin-top:4px"><div class="budget-bar-fill" style="width:${pct}%;background:${color}"></div></div>
       </div>
       <span style="font-family:var(--mono);font-size:13px;font-weight:700;color:${color}">${pct}%</span>
@@ -5297,7 +5395,7 @@ function renderMetasView() {
       <div class="meta-view-header">
         <div class="meta-view-icon">${m.icon || '🎯'}</div>
         <div class="meta-view-info">
-          <div class="meta-view-name">${m.nombre}</div>
+          <div class="meta-view-name">${esc(m.nombre)}</div>
           <div class="meta-view-fecha">${estadoFecha || '<span style="color:var(--text3)">Sin fecha límite</span>'}</div>
         </div>
         <div class="meta-view-amounts">
@@ -5372,8 +5470,8 @@ async function deleteMetaView(id) {
 }
 
 // ── Share ──
-async function shareAccess(){const email=document.getElementById('share-email').value.trim();const role=document.getElementById('share-role').value;if(!email){showToast('Ingresá un email');return;}try{const users=await fsList('users');const target=users.find(u=>u.email===email);if(!target){showToast('❌ Usuario no encontrado');return;}if(!userData.sharedWith)userData.sharedWith={};userData.sharedWith[target.id]={email,role,since:new Date().toISOString()};await saveToFirestore();document.getElementById('share-email').value='';renderSharedList();showToast('✅ Acceso compartido');}catch(e){showToast('Error: '+e.message);}}
-function renderSharedList(){const shared=userData.sharedWith||{};const el=document.getElementById('share-list');if(!el)return;const entries=Object.entries(shared);if(!entries.length){el.innerHTML='';return;}el.innerHTML=entries.map(([uid,info])=>`<div class="share-row"><div class="share-info"><div class="share-email">${info.email}</div><div class="share-role">${info.role==='editor'?'Colaborador':'Solo lectura'}</div></div><button class="btn-danger" style="padding:5px 10px;font-size:11px" onclick="revokeShare('${uid}')">Revocar</button></div>`).join('');}
+async function shareAccess(){const email=document.getElementById('share-email').value.trim();const role=document.getElementById('share-role').value;if(!email){showToast('Ingresá un email');return;}try{const targetId=await uidByEmail(email);if(!targetId){showToast('❌ Usuario no encontrado (tiene que haber entrado al menos una vez)');return;}if(!userData.sharedWith)userData.sharedWith={};userData.sharedWith[targetId]={email,role,since:new Date().toISOString()};await saveToFirestore();document.getElementById('share-email').value='';renderSharedList();showToast('✅ Acceso compartido');}catch(e){showToast('Error: '+e.message);}}
+function renderSharedList(){const shared=userData.sharedWith||{};const el=document.getElementById('share-list');if(!el)return;const entries=Object.entries(shared);if(!entries.length){el.innerHTML='';return;}el.innerHTML=entries.map(([uid,info])=>`<div class="share-row"><div class="share-info"><div class="share-email">${String(info.email).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}</div><div class="share-role">${info.role==='editor'?'Colaborador':'Solo lectura'}</div></div><button class="btn-danger" style="padding:5px 10px;font-size:11px" onclick="revokeShare('${uid}')">Revocar</button></div>`).join('');}
 async function revokeShare(uid){if(!confirm('¿Revocar acceso?'))return;delete userData.sharedWith[uid];await saveToFirestore();renderSharedList();showToast('Revocado');}
 
 // ── Export ──
@@ -5506,7 +5604,7 @@ function applyTheme(name){const theme=THEMES[name]||THEMES.dark;Object.entries(t
 function applyCustomColor(val){document.documentElement.style.setProperty('--accent',val);document.documentElement.style.setProperty('--accent2',val);localStorage.setItem('fc_custom_color',val);}
 function resetTheme(){localStorage.removeItem('fc_theme');localStorage.removeItem('fc_custom_color');applyTheme('dark');const cp=document.getElementById('custom-primary');if(cp)cp.value='#38bdf8';showToast('Tema restaurado');}
 function loadSavedTheme(){applyTheme(localStorage.getItem('fc_theme')||'dark');const cc=localStorage.getItem('fc_custom_color');if(cc){document.documentElement.style.setProperty('--accent',cc);const cp=document.getElementById('custom-primary');if(cp)cp.value=cc;}}
-function renderThemePanel(){const el=document.getElementById('theme-presets');if(el)el.innerHTML=Object.entries(THEMES).map(([k,t])=>`<button class="btn-secondary theme-preset-btn ${currentTheme===k?'active':''}" data-theme="${k}" style="text-align:left;padding:10px 12px;${currentTheme===k?'border-color:var(--accent);color:var(--accent)':''}" onclick="applyTheme('${k}')">${t.name}</button>`).join('');}
+function renderThemePanel(){const el=document.getElementById('theme-presets');if(el)el.innerHTML=Object.entries(THEMES).map(([k,t])=>`<button class="btn-secondary theme-preset-btn ${currentTheme===k?'active':''}" data-theme="${k}" style="text-align:left;padding:10px 12px;${currentTheme===k?'border-color:var(--accent);color:var(--accent)':''}" onclick="applyTheme('${k}')">${esc(t.name)}</button>`).join('');}
 function openThemePanel(){renderThemePanel();document.getElementById('theme-panel').classList.add('open');document.getElementById('theme-overlay').classList.add('open');}
 function closeThemePanel(){document.getElementById('theme-panel').classList.remove('open');document.getElementById('theme-overlay').classList.remove('open');}
 
@@ -5606,7 +5704,7 @@ function renderSmartBanner() {
     const colorTipo = ultimo.tipo === 'Gasto' ? 'var(--red)' : ultimo.tipo === 'Ingreso' ? 'var(--green)' : 'var(--accent)';
     html += `<div class="smart-last" style="display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--surface2);border-radius:var(--radius-sm);margin-bottom:14px;font-size:12px">
       <span style="color:var(--text3);flex-shrink:0">Última carga:</span>
-      <span style="color:var(--text);font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${ultimo.concepto}</span>
+      <span style="color:var(--text);font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ultimo.concepto)}</span>
       <span style="color:${colorTipo};font-family:var(--mono);font-weight:700;flex-shrink:0">${fmtARS(ultimo.importe)}</span>
       <span style="color:var(--text3);flex-shrink:0">${cuandoStr}</span>
     </div>`;
@@ -5636,7 +5734,7 @@ function renderRecurrentesBanner() {
           <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface2);border-radius:var(--radius-sm)">
             <span style="font-size:18px;flex-shrink:0">${CAT_ICONS[r.categoria]||'📦'}</span>
             <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.concepto}</div>
+              <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.concepto)}</div>
               <div style="font-size:11px;color:var(--text3)">~${fmtARS(r.importeProm)} · día ${r.diaTipico} · ${r.meses} meses</div>
             </div>
             <button class="btn-secondary" style="padding:5px 10px;font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3);flex-shrink:0" onclick="cargarRecurrente(${i})">+ Cargar</button>
@@ -5807,8 +5905,8 @@ function renderEsperados() {
         <button class="esperado-check" onclick="togglePagadoEsperado('${e.key.replace(/'/g, "\\'")}')"></button>
         <span style="font-size:20px;flex-shrink:0">${CAT_ICONS[e.categoria]||'📦'}</span>
         <div class="esperado-info">
-          <div class="esperado-concepto">${e.concepto}</div>
-          <div class="esperado-meta">${e.categoria} · día ${e.diaTipico}</div>
+          <div class="esperado-concepto">${esc(e.concepto)}</div>
+          <div class="esperado-meta">${esc(e.categoria)} · día ${e.diaTipico}</div>
         </div>
         <span class="esperado-monto">${fmtARS(e.importeProm)}</span>
       </div>
@@ -5819,8 +5917,8 @@ function renderEsperados() {
         <button class="esperado-check" onclick="togglePagadoEsperado('${e.key.replace(/'/g, "\\'")}')">✓</button>
         <span style="font-size:20px;flex-shrink:0;opacity:0.6">${CAT_ICONS[e.categoria]||'📦'}</span>
         <div class="esperado-info">
-          <div class="esperado-concepto">${e.concepto}</div>
-          <div class="esperado-meta">${e.categoria} · ${fmtARS(e.pagadoMov?.importe || e.importeProm)} pagado</div>
+          <div class="esperado-concepto">${esc(e.concepto)}</div>
+          <div class="esperado-meta">${esc(e.categoria)} · ${fmtARS(e.pagadoMov?.importe || e.importeProm)} pagado</div>
         </div>
         <span class="esperado-monto" style="color:var(--green)">✓</span>
       </div>
@@ -5951,8 +6049,8 @@ function renderLogros() {
         const ok = desbloqueados.includes(l);
         return `<div class="logro-card ${ok ? 'unlocked' : 'locked'}">
           <span class="logro-emoji">${l.emoji}</span>
-          <div class="logro-titulo">${l.titulo}</div>
-          <div class="logro-desc">${l.desc}</div>
+          <div class="logro-titulo">${esc(l.titulo)}</div>
+          <div class="logro-desc">${esc(l.desc)}</div>
         </div>`;
       }).join('')}
     </div>
@@ -6269,7 +6367,7 @@ function renderTarjetasSelector() {
   const sel = document.getElementById('m-tarjeta-cuota');
   if (!sel) return;
   sel.innerHTML = '<option value="">Sin tarjeta específica</option>' +
-    tarjetas.map(t=>`<option value="${t.id}">${t.nombre} (${t.red||'Visa'} · ${t.tipo==='debito'?'Débito':'Crédito'})</option>`).join('');
+    tarjetas.map(t=>`<option value="${t.id}">${esc(t.nombre)} (${t.red||'Visa'} · ${t.tipo==='debito'?'Débito':'Crédito'})</option>`).join('');
 }
 function toggleFijoModal(){const btn=document.getElementById('toggle-fijo');btn.classList.toggle('on');document.getElementById('fijo-body').style.display=btn.classList.contains('on')?'':'none';}
 function toggleDivisaModal(){const btn=document.getElementById('toggle-divisa');const on=btn.classList.toggle('on');document.getElementById('divisa-body').style.display=on?'':'none';if(on&&DOLAR_RATES.blue>0)document.getElementById('m-divisa-cotiz').value=Math.round(DOLAR_RATES.blue);}
@@ -6352,17 +6450,17 @@ async function loadAdminUsers(){
           const esVencido = u._vencido;
           return `<div class="admin-user-row">
             <div class="admin-user-info">
-              <div class="admin-user-name">${u.displayName}</div>
-              <div class="admin-user-email">${u.displayEmail}</div>
+              <div class="admin-user-name">${esc(u.displayName)}</div>
+              <div class="admin-user-email">${esc(u.displayEmail)}</div>
               ${esVencido ? '<div style="font-size:11px;color:var(--red);font-weight:700">⏰ Acceso vencido</div>' : '<div style="font-size:11px;color:var(--text3)">Solicitud nueva</div>'}
             </div>
             <div class="admin-actions" style="flex-wrap:wrap;gap:4px">
               <button class="btn-secondary" style="font-size:11px;color:var(--accent);border-color:rgba(56,189,248,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',5)">🎁 5 días</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',5)">🎁 5 días</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',30)">✓ 30 días</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',30)">✓ 30 días</button>
               <button class="btn-danger" style="font-size:11px"
-                onclick="eliminarUsuario('${u.id}','${u.displayEmail}')">🗑</button>
+                onclick="eliminarUsuario('${escJs(u.id)}','${escJs(u.displayEmail)}')">🗑</button>
             </div>
           </div>`;
         }).join('')
@@ -6392,28 +6490,28 @@ async function loadAdminUsers(){
           const planInfo = PLANES[planActual] || PLANES.completo;
           return `<div class="admin-user-row">
             <div class="admin-user-info">
-              <div class="admin-user-name">${u.displayName}
-                <span style="display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:100px;color:#0f172a;background:${planInfo.color};margin-left:6px">${planInfo.nombre}</span>
+              <div class="admin-user-name">${esc(u.displayName)}
+                <span style="display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:100px;color:#0f172a;background:${planInfo.color};margin-left:6px">${esc(planInfo.nombre)}</span>
               </div>
-              <div class="admin-user-email">${u.displayEmail}</div>
+              <div class="admin-user-email">${esc(u.displayEmail)}</div>
               <div style="font-size:11px;color:var(--text3);margin-top:1px">${(u.movimientos||[]).length} movimientos · $${planInfo.precio.toLocaleString('es-AR')}/mes</div>
               ${venceInfo}
             </div>
             <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end">
               ${venceBadge}
-              <select onchange="cambiarPlan('${u.id}','${u.displayEmail}',this.value)" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:11px;padding:4px 6px;border-radius:6px;cursor:pointer">
+              <select onchange="cambiarPlan('${escJs(u.id)}','${escJs(u.displayEmail)}',this.value)" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:11px;padding:4px 6px;border-radius:6px;cursor:pointer">
                 <option value="basico" ${planActual==='basico'?'selected':''}>Básico</option>
                 <option value="completo" ${planActual==='completo'?'selected':''}>Completo</option>
                 <option value="personalizado" ${planActual==='personalizado'?'selected':''}>Personalizado</option>
               </select>
               <button class="btn-secondary" style="font-size:11px;color:var(--accent);border-color:rgba(56,189,248,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',5)">+5d</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',5)">+5d</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--green);border-color:rgba(74,222,128,0.3)"
-                onclick="darAcceso('${u.id}','${u.displayEmail}',30)">+30d</button>
+                onclick="darAcceso('${escJs(u.id)}','${escJs(u.displayEmail)}',30)">+30d</button>
               <button class="btn-secondary" style="font-size:11px;color:var(--yellow);border-color:rgba(251,191,36,0.3)"
-                onclick="revokeUser('${u.id}','${u.displayEmail}')">⏸</button>
+                onclick="revokeUser('${escJs(u.id)}','${escJs(u.displayEmail)}')">⏸</button>
               <button class="btn-danger" style="font-size:11px"
-                onclick="eliminarUsuario('${u.id}','${u.displayEmail}')">🗑</button>
+                onclick="eliminarUsuario('${escJs(u.id)}','${escJs(u.displayEmail)}')">🗑</button>
             </div>
           </div>`;
         }).join('')
@@ -6630,7 +6728,7 @@ function renderPromosCategoria(cat) {
             <div style="flex:1;min-width:0">
               <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:2px">${p.medio}</div>
               <div style="font-size:11px;color:var(--text3)">${p.banco}${p.red&&p.red!=='-'?' · '+p.red:''}${p.tipo&&p.tipo!=='-'?' · '+p.tipo:''}</div>
-              <div style="font-size:11px;color:var(--text2);margin-top:2px">${p.detalle} ${p.tope&&p.tope!=='-'?'· Tope '+p.tope:''}</div>
+              <div style="font-size:11px;color:var(--text2);margin-top:2px">${esc(p.detalle)} ${p.tope&&p.tope!=='-'?'· Tope '+p.tope:''}</div>
             </div>
             ${tieneTarjeta ? '<div style="flex-shrink:0;color:var(--green);font-size:18px" title="Tenés esta tarjeta">✓</div>' : ''}
           </div>`;
@@ -6668,7 +6766,7 @@ function renderMisTarjetasChips() {
   }
   el.innerHTML = tarjetas.map(t =>
     `<span class="badge" style="background:${t.color||'#1d4ed8'}22;color:${t.color||'#38bdf8'};border:1px solid ${t.color||'#1d4ed8'}44;font-size:11px;padding:4px 10px">
-      ${t.tipo==='debito'?'🏧':'💳'} ${t.nombre} · ${t.red||'Visa'}
+      ${t.tipo==='debito'?'🏧':'💳'} ${esc(t.nombre)} · ${t.red||'Visa'}
     </span>`
   ).join('');
 }
@@ -6829,7 +6927,7 @@ function renderPromos(promos, dia) {
               ${p.match?'<span style="background:rgba(74,222,128,0.15);border-radius:4px;padding:2px 6px;font-size:10px;font-weight:700;color:var(--green)">✓ Tu tarjeta</span>':''}
             </div>
             <!-- Detail -->
-            ${p.detalle?`<div style="font-size:10px;color:var(--text3);line-height:1.4;border-top:1px solid var(--border);padding-top:6px;margin-top:2px">${p.detalle}</div>`:''}
+            ${p.detalle?`<div style="font-size:10px;color:var(--text3);line-height:1.4;border-top:1px solid var(--border);padding-top:6px;margin-top:2px">${esc(p.detalle)}</div>`:''}
           </div>`).join('')}
         </div>
       </div>`;
@@ -6964,7 +7062,7 @@ function renderDivisor() {
   const pl = document.getElementById('personas-list');
   if (pl) pl.innerHTML = divisorData.personas.map(p => `
     <div class="wallet-init-row" data-pid="${p.id}">
-      <input type="text" class="mform-input pnombre" value="${p.nombre}" placeholder="Nombre"
+      <input type="text" class="mform-input pnombre" value="${esc(p.nombre)}" placeholder="Nombre"
         style="flex:1;margin-right:8px" oninput="updatePersona(${p.id},'nombre',this.value)">
       <div style="display:flex;align-items:center;gap:6px">
         <span style="font-size:12px;color:var(--text3);white-space:nowrap">$</span>
@@ -6980,7 +7078,7 @@ function renderDivisor() {
   if (gl) gl.innerHTML = divisorData.gastos.length
     ? divisorData.gastos.map(g => `
         <div class="wallet-init-row" data-gid="${g.id}">
-          <input type="text" class="mform-input gnombre" value="${g.nombre}" placeholder="Concepto"
+          <input type="text" class="mform-input gnombre" value="${esc(g.nombre)}" placeholder="Concepto"
             style="flex:1;margin-right:8px" oninput="updateGastoDiv(${g.id},'nombre',this.value)">
           <div style="display:flex;align-items:center;gap:6px">
             <span style="font-size:12px;color:var(--text3)">$</span>
@@ -7023,10 +7121,10 @@ function calcularDivisor() {
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
         <div style="display:flex;align-items:center;gap:10px">
           <div style="width:38px;height:38px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--purple));display:flex;align-items:center;justify-content:center;font-weight:800;color:#0f172a;font-size:16px;flex-shrink:0">
-            ${r.nombre[0].toUpperCase()}
+            ${esc(r.nombre[0].toUpperCase())}
           </div>
           <div>
-            <div style="font-size:14px;font-weight:700;color:var(--text)">${r.nombre}</div>
+            <div style="font-size:14px;font-weight:700;color:var(--text)">${esc(r.nombre)}</div>
             <div style="font-size:11px;color:var(--text3)">Ingresa ${fmtARS(r.ingreso)} · ${Math.round(r.pct*100)}% del total</div>
           </div>
         </div>
@@ -7044,7 +7142,7 @@ function calcularDivisor() {
         <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px">
           ${divisorData.gastos.map(g=>`
             <span style="background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:11px;color:var(--text2)">
-              ${g.nombre}: <b>${fmtARS(Math.round(g.monto*r.pct))}</b>
+              ${esc(g.nombre)}: <b>${fmtARS(Math.round(g.monto*r.pct))}</b>
             </span>`).join('')}
         </div>` : ''}
     </div>`).join('');
@@ -7052,7 +7150,7 @@ function calcularDivisor() {
   expEl.innerHTML = `
     <b>Total a dividir:</b> ${fmtARS(totalGas)}<br>
     <b>Total ingresos:</b> ${fmtARS(totalIng)}<br><br>
-    ${resultados.map(r=>`${r.nombre} gana ${fmtARS(r.ingreso)} = <b>${Math.round(r.pct*100)}%</b> del ingreso → paga <b>${fmtARS(r.monto)}</b>`).join('<br>')}`;
+    ${resultados.map(r=>`${esc(r.nombre)} gana ${fmtARS(r.ingreso)} = <b>${Math.round(r.pct*100)}%</b> del ingreso → paga <b>${fmtARS(r.monto)}</b>`).join('<br>')}`;
 }
 
 // ══════════════════════════════════════════════
@@ -7103,9 +7201,8 @@ async function sendNotifToAdmin(titulo, mensaje) {
 
 async function guardarConfigGlobal(nuevoCampo) {
   try {
-    // Leer config actual
-    let existing = {};
-    try { existing = await fsGet('config', 'global') || {}; } catch(e) {}
+    // Leer config actual (si falla la lectura no se guarda, para no perder las otras claves)
+    const existing = await fsGet('config', 'global') || {};
     // Merge y guardar
     const merged = {...existing, ...nuevoCampo};
     // Try PATCH first, then POST if not found
@@ -7249,8 +7346,8 @@ function openNotifPanel() {
   const lista = panel.querySelector('#notif-list') || panel;
   const contenido = notifs.length ? notifs.map(n => `
     <div style="padding:12px;background:${n.urgente?'rgba(248,113,113,0.08)':'var(--surface2)'};border:1px solid ${n.urgente?'rgba(248,113,113,0.3)':'var(--border)'};border-radius:var(--radius-sm);margin-bottom:8px;cursor:${n.id?'pointer':'default'}" ${n.id?`onclick="closeNotifPanel();marcarPagado(${n.id})"`:''}>
-      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${n.titulo||n.title||''}</div>
-      <div style="font-size:12px;color:var(--text2)">${n.mensaje||n.desc||''}</div>
+      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${esc(n.titulo||n.title||'')}</div>
+      <div style="font-size:12px;color:var(--text2)">${esc(n.mensaje||n.desc||'')}</div>
     </div>`).join('')
   : '<div style="font-size:13px;color:var(--text3);text-align:center;padding:20px">Sin notificaciones pendientes ✅<br><br><span style="font-size:11px">Las alertas aparecen cuando tenés pagos por vencer, presupuesto al límite o sin cargar gastos hace 5+ días.</span></div>';
 
@@ -7269,8 +7366,8 @@ function openNotifPanel() {
     if (listEl2 && notifs2.length !== notifs.length) {
       listEl2.innerHTML = notifs2.length ? notifs2.map(n => `
         <div style="padding:12px;background:${n.urgente?'rgba(248,113,113,0.08)':'var(--surface2)'};border:1px solid ${n.urgente?'rgba(248,113,113,0.3)':'var(--border)'};border-radius:var(--radius-sm);margin-bottom:8px">
-          <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${n.titulo||n.title||''}</div>
-          <div style="font-size:12px;color:var(--text2)">${n.mensaje||n.desc||''}</div>
+          <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px">${esc(n.titulo||n.title||'')}</div>
+          <div style="font-size:12px;color:var(--text2)">${esc(n.mensaje||n.desc||'')}</div>
         </div>`).join('') : '<div style="font-size:13px;color:var(--text3);text-align:center;padding:20px">Sin notificaciones pendientes ✅</div>';
     }
   }).catch(()=>{});
@@ -7427,7 +7524,7 @@ function renderDeudas() {
             <span class="deuda-tipo-badge ${d.tipo === 'me_deben' ? 'me-deben' : 'debo'}">${d.tipo === 'me_deben' ? '💚 Me deben' : '🔴 Debo'}</span>
             ${saldada ? '<span style="font-size:11px;color:var(--green);font-weight:700">✅ Saldada</span>' : ''}
           </div>
-          <div class="deuda-nombre">${d.nombre}</div>
+          <div class="deuda-nombre">${esc(d.nombre)}</div>
           <div class="deuda-meta">${d.fecha ? new Date(d.fecha+'T12:00:00').toLocaleDateString('es-AR') : ''}${cuotasInfo}${vencInfo}</div>
         </div>
         <div class="deuda-monto" style="color:${color}">
@@ -7482,10 +7579,9 @@ async function vincularPareja() {
   if (!email || !nombre) { showToast('Completá email y nombre'); return; }
   if (email === currentUser.email) { showToast('No podés vincularte con vos mismo'); return; }
   try {
-    const users  = await fsList('users');
-    const target = users.find(u => u.email === email);
-    if (!target) { showToast('❌ Usuario no encontrado en FlowCash'); return; }
-    userData.pareja = { activo: true, email, nombre, uid: target.id };
+    const targetId = await uidByEmail(email);
+    if (!targetId) { showToast('❌ Usuario no encontrado en FlowCash (tiene que haber entrado al menos una vez)'); return; }
+    userData.pareja = { activo: true, email, nombre, uid: targetId };
     await saveToFirestore();
     renderPareja();
     showToast(`✅ Vinculado con ${nombre}`);
@@ -7511,11 +7607,13 @@ async function renderPareja() {
   if (pareja.activo && pareja.email) {
     if (emailInput)  emailInput.value  = pareja.email;
     if (nombreInput) nombreInput.value = pareja.nombre;
-    if (status)  status.innerHTML = `<span style="color:var(--green)">✅ Vinculado con ${pareja.nombre} (${pareja.email})</span>`;
+    if (status)  status.innerHTML = `<span style="color:var(--green)">✅ Vinculado con ${esc(pareja.nombre)} (${esc(pareja.email)})</span>`;
     if (desvBtn) desvBtn.style.display = '';
     if (statsCard) statsCard.style.display = '';
     try {
-      const parejaData = pareja.uid ? await fsGet('users', pareja.uid) : null;
+      // Solo se puede leer si la otra persona también te vinculó
+      const parejaData = pareja.uid ? await fsGet('users', pareja.uid).catch(() => null) : null;
+      if (!parejaData && status) status.innerHTML = `<span style="color:var(--text3)">⏳ Falta que ${esc(pareja.nombre)} también te vincule desde su cuenta. Mientras tanto ves solo tus números.</span>`;
       const misMovs    = userData.movimientos || [];
       const parejMovs  = parejaData ? (parejaData.movimientos || []) : [];
       const hoy = new Date();
@@ -7558,8 +7656,8 @@ async function renderPareja() {
         <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border2)">
           <div style="width:34px;height:34px;border-radius:var(--radius-sm);background:${txIconBg(m)};display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">${txIcon(m)}</div>
           <div style="flex:1;min-width:0">
-            <div style="font-size:13px;font-weight:600;color:var(--text)">${m.concepto}</div>
-            <div style="font-size:11px;color:var(--text3)">${m._quien} · ${m.categoria} · ${m.fecha}</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(m.concepto)}</div>
+            <div style="font-size:11px;color:var(--text3)">${esc(m._quien)} · ${esc(m.categoria)} · ${m.fecha}</div>
           </div>
           <div style="font-size:13px;font-weight:700;font-family:var(--mono);color:${m.tipo==='Ingreso'?'var(--green)':'var(--red)'};flex-shrink:0">${m.tipo==='Ingreso'?'+':'−'}${fmtARS(m.importe)}</div>
         </div>`).join('') : '<div style="font-size:13px;color:var(--text3);padding:16px 0;text-align:center">Sin movimientos este mes</div>';
@@ -7608,8 +7706,8 @@ function buildContextoFinanciero() {
   const catMap   = {};
   mesMov.filter(m=>m.tipo==='Gasto').forEach(m=>{catMap[m.categoria]=(catMap[m.categoria]||0)+m.importe;});
   const topCats  = Object.entries(catMap).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([c,v])=>`${c}: $${v.toLocaleString('es-AR')}`).join(', ');
-  const metas    = (userData.metas||[]).map(m=>`${m.nombre}: ${Math.round(((m.actual||0)/m.objetivo)*100)}%`).join(', ');
-  const deudas   = (userData.deudas||[]).filter(d=>(d.pagado||0)<d.monto).map(d=>`${d.nombre} ${d.tipo==='me_deben'?'(me deben)':'(debo)'}: $${Math.max(0,d.monto-(d.pagado||0)).toLocaleString('es-AR')}`).join(', ');
+  const metas    = (userData.metas||[]).map(m=>`${esc(m.nombre)}: ${Math.round(((m.actual||0)/m.objetivo)*100)}%`).join(', ');
+  const deudas   = (userData.deudas||[]).filter(d=>(d.pagado||0)<d.monto).map(d=>`${esc(d.nombre)} ${d.tipo==='me_deben'?'(me deben)':'(debo)'}: $${Math.max(0,d.monto-(d.pagado||0)).toLocaleString('es-AR')}`).join(', ');
   const budgets  = Object.entries(userData.budgets||{}).map(([c,l])=>{
     const gastado=mesMov.filter(m=>m.tipo==='Gasto'&&m.categoria===c).reduce((s,m)=>s+m.importe,0);
     return `${c}: $${gastado.toLocaleString('es-AR')}/$${l.toLocaleString('es-AR')} (${Math.round(gastado/l*100)}%)`;
@@ -7796,8 +7894,8 @@ Si hay varios items, listalos todos. Los importes en pesos argentinos como núme
       return `
       <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border2)" id="ticket-item-${i}">
         <div style="flex:1;min-width:0">
-          <div style="font-size:13px;font-weight:600;color:var(--text)">${item.concepto}</div>
-          <div style="font-size:11px;color:var(--text3)">${item.categoria} · <input type="date" value="${fechaItem}" style="background:none;border:none;color:var(--text3);font-family:var(--font);font-size:11px;cursor:pointer" id="ti-fecha-${i}"></div>
+          <div style="font-size:13px;font-weight:600;color:var(--text)">${esc(item.concepto)}</div>
+          <div style="font-size:11px;color:var(--text3)">${esc(item.categoria)} · <input type="date" value="${fechaItem}" style="background:none;border:none;color:var(--text3);font-family:var(--font);font-size:11px;cursor:pointer" id="ti-fecha-${i}"></div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
           <select style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--font);font-size:11px;padding:3px 6px" id="ti-wallet-${i}">
